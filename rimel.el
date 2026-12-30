@@ -431,15 +431,72 @@ are displayed externally (e.g., via posframe)."
    context " " (eq rimel-inline-preedit 'candidate)))
 
 ;; Posframe backend
-(defun rimel--at-screen-bottom-p ()
-  "At screen bottom or not."
-  (condition-case nil
-      (let* ((pmax   (point-max))
-             (pt     (min (point) pmax))
-             (wstart (min (window-start) pmax)))
-        (>= (count-screen-lines wstart pt)
-            (- (window-body-height) 1)))
-    (error nil)))
+
+(defun rimel--posframe-poshandler (info)
+  "Compute candidate posframe `(X . Y)' coordinates from INFO.
+Falls back safely when `posn-at-point' returns nil (e.g. when an
+inline preedit overlay wraps the bottom line off-screen before
+redisplay), and accounts for TUI `tty-child-frames' borders when
+deciding whether to flip the popup above the cursor."
+  (let* ((x-offset (or (plist-get info :x-pixel-offset) 0))
+         (y-offset (or (plist-get info :y-pixel-offset) 0))
+         (position (plist-get info :position)))
+    (if (and (consp position)
+             (integerp (car position))
+             (integerp (cdr position)))
+        (cons (+ (car position) x-offset)
+              (+ (cdr position) y-offset))
+      (let* ((pf-width (or (plist-get info :posframe-width) 0))
+             (pf-height (or (plist-get info :posframe-height) 0))
+             (window (plist-get info :parent-window))
+             (parent-frame (plist-get info :parent-frame))
+             (posframe (plist-get info :posframe))
+             (xmax (plist-get info :parent-frame-width))
+             (ymax (plist-get info :parent-frame-height))
+             (usable-ymax (max 0 (- ymax
+                                    (if (window-minibuffer-p window)
+                                        0
+                                      (or (plist-get info :minibuffer-height) 0)))))
+             (font-height (or (plist-get info :font-height) 1))
+             (wstart (window-start window))
+             (posn (cond
+                    ((integerp position)
+                     (or (posn-at-point position window)
+                         (and (> position wstart)
+                              (posn-at-point (1- position) window))))
+                    ((and (consp position) (listp (cdr position)))
+                     position)))
+             (win-inside (window-inside-pixel-edges window))
+             (text-top (+ (cadr (window-pixel-edges window))
+                          (or (plist-get info :tab-line-height) 0)
+                          (or (plist-get info :header-line-height) 0)))
+             ;; Decorated TTY child frames draw 1-cell borders outside
+             ;; `frame-pixel-width' and `frame-pixel-height'.
+             (border (if (and (not (display-graphic-p parent-frame))
+                              posframe
+                              (not (frame-parameter posframe 'undecorated)))
+                         1
+                       0))
+             (xy (and posn (posn-x-y posn)))
+             (obj-xy (and posn (posn-object-x-y posn)))
+             (cursor-x (+ (car win-inside)
+                          (if posn
+                              (- (or (car xy) 0) (or (car obj-xy) 0))
+                            0)))
+             (cursor-y (if posn
+                           (+ text-top (- (or (cdr xy) 0) (or (cdr obj-xy) 0)))
+                         (if (and (integerp position)
+                                  (> position wstart)
+                                  (>= position (window-end window t)))
+                             (max text-top (- (nth 3 win-inside) font-height))
+                           text-top)))
+             (y-below (+ cursor-y font-height border y-offset))
+             (y-above (- cursor-y pf-height border y-offset))
+             (y (max border (if (> (+ y-below pf-height border) usable-ymax)
+                                y-above
+                              y-below))))
+        (cons (max border (min (+ cursor-x x-offset) (- xmax pf-width border)))
+              y)))))
 
 (defun rimel--posframe-show (context)
   "Display candidates from CONTEXT in a posframe near cursor.
@@ -452,19 +509,21 @@ prompt string for `read-key' when posframe is unavailable (TUI)."
                      context sep rimel-candidate-show-preedit)))
       (if (not content)
           (rimel--posframe-hide)
-        (apply #'posframe-show
-         rimel--posframe-buffer
-         :string content
-         :x-pixel-offset 2
-         ;; for TUI emacs
-         :y-pixel-offset (if (rimel--at-screen-bottom-p) -3 1)
-         :position (point)
-         :background-color (face-background 'rimel-posframe-face nil t)
-         :foreground-color (face-foreground 'rimel-posframe-face nil t)
-         :border-color (face-background 'rimel-posframe-border-face nil t)
-         :min-width rimel-posframe-min-width
-         :timeout nil
-         rimel-posframe-properties)
+        (let* ((graphic-p (display-graphic-p))
+               (props (append rimel-posframe-properties
+                              (list :poshandler #'rimel--posframe-poshandler
+                                    :x-pixel-offset (if graphic-p 2 0)
+                                    :y-pixel-offset (if graphic-p 1 0)))))
+          (apply #'posframe-show
+                 rimel--posframe-buffer
+                 :string content
+                 :position (point)
+                 :background-color (face-background 'rimel-posframe-face nil t)
+                 :foreground-color (face-foreground 'rimel-posframe-face nil t)
+                 :border-color (face-background 'rimel-posframe-border-face nil t)
+                 :min-width rimel-posframe-min-width
+                 :timeout nil
+                 props))
         nil))))
 
 (defun rimel--posframe-hide ()

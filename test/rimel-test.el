@@ -645,16 +645,135 @@ handle digit separators (1,000)."
   (should (cl-find "C-n" rimel-keymap :key #'car :test #'equal)))      ; C-n mapped
 
 ;; -----------------------------------------------------------------------
-;; Test: posframe bottom detection
+;; Test: posframe positioning
 ;; -----------------------------------------------------------------------
 
-(ert-deftest rimel-test-at-screen-bottom ()
-  "Test screen bottom detection."
+(defun rimel-test--make-poshandler-info (&rest overrides)
+  "Build a sample `rimel--posframe-poshandler' info plist with OVERRIDES."
+  (let ((defaults (list :position 5
+                        :parent-window (selected-window)
+                        :parent-frame (selected-frame)
+                        :posframe 'mock-frame
+                        :parent-frame-width 80
+                        :parent-frame-height 24
+                        :parent-window-end 18
+                        :minibuffer-height 1
+                        :header-line-height 0
+                        :tab-line-height 0
+                        :font-height 1
+                        :posframe-width 20
+                        :posframe-height 1
+                        :x-pixel-offset 0
+                        :y-pixel-offset 0)))
+    (while overrides
+      (setq defaults (plist-put defaults (car overrides) (cadr overrides))
+            overrides (cddr overrides)))
+    defaults))
+
+(ert-deftest rimel-test-posframe-poshandler-nil-posn-fallback ()
+  "Test nil `posn-at-point' fallback at bottom, previous char, and top."
   (with-temp-buffer
-    ;; At top of buffer — should not be at bottom
+    (insert "line1\nline2\nline3")
+    (goto-char (point-max))
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _) nil))
+              ((symbol-function 'frame-parameter) (lambda (_f _p) nil))
+              ((symbol-function 'window-minibuffer-p) (lambda (&optional _) nil))
+              ((symbol-function 'window-start) (lambda (&optional _) 1))
+              ((symbol-function 'window-end) (lambda (&optional _w _u) 10))
+              ((symbol-function 'window-pixel-edges) (lambda (&optional _) '(0 1 80 23)))
+              ((symbol-function 'window-inside-pixel-edges) (lambda (&optional _) '(0 1 80 22))))
+      ;; Both pt and (1- pt) return nil at bottom (even when stale :parent-window-end
+      ;; drifted past pt after an insertion): `(window-end window t)' returns 10 <= pt,
+      ;; so anchor to bottom line (y=21) and flip above -> y=19 (never y=0 or top).
+      (cl-letf (((symbol-function 'posn-at-point) (lambda (_pt &optional _w) nil)))
+        (should (equal (rimel--posframe-poshandler
+                        (rimel-test--make-poshandler-info
+                         :position (point) :parent-window-end (1+ (point))))
+                       '(1 . 19)))
+        ;; At top of window (pt == window-start): stay anchored to top, not bottom.
+        (should (equal (rimel--posframe-poshandler
+                        (rimel-test--make-poshandler-info
+                         :position 1 :parent-window-end 1))
+                       '(1 . 3))))
+      ;; When only pt is nil (e.g. after-string wrap at eol), fall back to (1- pt).
+      (let ((pt (point)))
+        (cl-letf (((symbol-function 'posn-at-point)
+                   (lambda (p &optional _w)
+                     (when (= p (1- pt))
+                       (list (selected-window) p '(78 . 19) 0 nil p '(78 . 19) nil '(0 . 0) '(1 . 0))))))
+          (should (equal (rimel--posframe-poshandler
+                          (rimel-test--make-poshandler-info :position pt))
+                         '(59 . 18))))))))
+
+(ert-deftest rimel-test-posframe-poshandler-tui-flip-and-border ()
+  "Test TUI posframe flipping near bottom with and without border."
+  (with-temp-buffer
     (insert "line1")
-    (goto-char (point-min))
-    (should-not (rimel--at-screen-bottom-p))))             ; top is not bottom
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _) nil))
+              ((symbol-function 'window-minibuffer-p) (lambda (&optional _) nil))
+              ((symbol-function 'window-start) (lambda (&optional _) 1))
+              ((symbol-function 'window-pixel-edges) (lambda (&optional _) '(0 1 80 23)))
+              ((symbol-function 'window-inside-pixel-edges) (lambda (&optional _) '(0 1 80 22)))
+              ((symbol-function 'posn-at-point)
+               (lambda (pt &optional _w)
+                 (when (= pt 5)
+                   (list (selected-window) 5 '(10 . 19) 0 nil 5 '(10 . 19) nil '(0 . 0) '(1 . 0))))))
+      (let ((info (rimel-test--make-poshandler-info)))
+        ;; Decorated TUI child frame (border=1): cursor-y=20, below would reach 24 > 23,
+        ;; so it flips above cursor: 20 - 1 - 1 = 18.
+        (cl-letf (((symbol-function 'frame-parameter) (lambda (_f _p) nil)))
+          (should (equal (rimel--posframe-poshandler info) '(10 . 18))))
+        ;; Undecorated TUI child frame (border=0): cursor-y=20, below is 21 (21 + 1 <= 23).
+        (cl-letf (((symbol-function 'frame-parameter) (lambda (_f p) (eq p 'undecorated))))
+          (should (equal (rimel--posframe-poshandler info) '(10 . 21))))))))
+
+(ert-deftest rimel-test-posframe-poshandler-gui-flip-and-cons ()
+  "Test GUI upward flip respects positive y-offset and absolute cons positions."
+  (with-temp-buffer
+    (insert "line1")
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _) t))
+              ((symbol-function 'window-minibuffer-p) (lambda (&optional _) nil))
+              ((symbol-function 'window-start) (lambda (&optional _) 1))
+              ((symbol-function 'window-pixel-edges) (lambda (&optional _) '(0 0 800 780)))
+              ((symbol-function 'window-inside-pixel-edges) (lambda (&optional _) '(0 0 800 760)))
+              ((symbol-function 'posn-at-point)
+               (lambda (pt &optional _w)
+                 (when (= pt 5)
+                   (list (selected-window) 5 '(100 . 750) 0 nil 5 '(100 . 750) nil '(0 . 0) '(1 . 0))))))
+      ;; GUI cursor-y=750, font-height=20, pf-height=30, y-offset=5, usable-ymax=780:
+      ;; below would be 775+30=805 > 780, so flip above: 750 - 30 - 5 = 715 (5px above cursor).
+      (should (equal (rimel--posframe-poshandler
+                      (rimel-test--make-poshandler-info
+                       :parent-frame-width 800
+                       :parent-frame-height 800
+                       :minibuffer-height 20
+                       :font-height 20
+                       :posframe-width 200
+                       :posframe-height 30
+                       :x-pixel-offset 2
+                       :y-pixel-offset 5))
+                     '(102 . 715)))
+      ;; Absolute (X . Y) cons position passes through with offsets applied.
+      (should (equal (rimel--posframe-poshandler
+                      (rimel-test--make-poshandler-info
+                       :position '(10 . 20)
+                       :x-pixel-offset 2
+                       :y-pixel-offset 5))
+                     '(12 . 25))))))
+
+(ert-deftest rimel-test-posframe-show-poshandler-defaults-and-override ()
+  "Test default poshandler and `rimel-posframe-properties' override."
+  (let ((captured nil))
+    (cl-letf (((symbol-function 'require)
+               (lambda (feat &rest _) (eq feat 'posframe)))
+              ((symbol-function 'posframe-show)
+               (lambda (_buf &rest args) (setq captured args))))
+      (let ((rimel-posframe-properties '(:border-width 1)))
+        (rimel--posframe-show '((menu . ((candidates . ("你"))))))
+        (should (eq (plist-get captured :poshandler) #'rimel--posframe-poshandler)))
+      (let ((rimel-posframe-properties '(:poshandler my-custom-poshandler :border-width 2)))
+        (rimel--posframe-show '((menu . ((candidates . ("你"))))))
+        (should (eq (plist-get captured :poshandler) 'my-custom-poshandler))))))
 
 ;; -----------------------------------------------------------------------
 ;; Test: show-candidates dispatching
